@@ -218,12 +218,26 @@ def _name_key(name):
     return (words[0], words[-1]) if len(words) >= 2 else None
 
 
-def _names_compatible(a, b):
-    x, y = _name_words(a), _name_words(b)
+def _combine_name_words(x: list[str], y: list[str]) -> list[str] | None:
+    """Keep the most specific given names seen so far, or reject a conflict.
+
+    Missing middle names add no constraints. An initial can agree with a
+    full name, but must never erase it when checking a later byline.
+    """
     if len(x) < 2 or len(y) < 2 or x[-1] != y[-1]:
-        return False
-    compatible = lambda left, right: left == right or (min(len(left), len(right)) == 1 and left[0] == right[0])
-    return compatible(x[0], y[0]) and all(compatible(left, right) for left, right in zip(x[1:-1], y[1:-1]))
+        return None
+    combined = (x if len(x) >= len(y) else y).copy()
+    for i, (left, right) in enumerate(zip(x[:-1], y[:-1])):
+        if left == right:
+            continue
+        if left[0] != right[0] or min(len(left), len(right)) > 1:
+            return None
+        combined[i] = left if len(left) > 1 else right
+    return combined
+
+
+def _names_compatible(a, b):
+    return _combine_name_words(_name_words(a), _name_words(b)) is not None
 
 
 def _deduplicate_bylines(records):
@@ -460,8 +474,12 @@ def resolve_identities(works_glob: str, nodes_path: str, out_dir: Path, *,
             n_orcids = con.execute("SELECT count(DISTINCT raw_orcid) FROM merge_evidence WHERE author_id IN (SELECT unnest(?)) AND raw_orcid IS NOT NULL", [sources]).fetchone()[0]
             if n_orcids != 1:
                 continue
+            # Pairwise compatibility is not transitive: Taylor Example
+            # matches both Taylor A. Example and Taylor B. Example. Check
+            # every byline against the whole component before merging it.
+            name_words = _name_words(component[0][1])
             supported = True
-            for source, anchor_name, _ in component:
+            for source, _, _ in component:
                 count = con.execute("SELECT count(*) FROM merge_evidence WHERE author_id = ?", [source]).fetchone()[0]
                 if count > max_profile_works:
                     supported = False
@@ -473,7 +491,8 @@ def resolve_identities(works_glob: str, nodes_path: str, out_dir: Path, *,
                 anchor_fields = {r[3] for r in anchors if r[3]}
                 anchor_coauthors = {a for r in anchors for a in r[4] if a != source}
                 for name, raw_orcid, institutions, field, authors in bylines:
-                    if not _names_compatible(name, anchor_name):
+                    name_words = _combine_name_words(name_words, _name_words(name))
+                    if name_words is None:
                         supported = False
                         break
                     if raw_orcid is None and field and anchor_fields and field not in anchor_fields:

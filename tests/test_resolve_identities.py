@@ -1,8 +1,10 @@
 import json
+from itertools import permutations
 
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 from pipeline.resolve_identities import Authorship, partition_profile, resolve_identities
 
@@ -114,7 +116,6 @@ def test_same_inputs_and_registry_produce_stable_identity_ids(tmp_path):
 def test_missing_evidence_fails_clearly_instead_of_claiming_a_repair(tmp_path):
     works, nodes = make_inputs(tmp_path)
     pq.write_table(pq.read_table(works).drop(["authorship_evidence"]), works)
-    import pytest
     with pytest.raises(ValueError, match="authorship_evidence"):
         resolve_identities(str(works), str(nodes), tmp_path / "resolved")
 
@@ -162,6 +163,44 @@ def test_same_orcid_but_contradictory_middle_names_does_not_merge(tmp_path):
     assert report["merged_profiles"] == 0
 
 
+@pytest.mark.parametrize("names", list(permutations(("Taylor A. Example", "Taylor Example", "Taylor B. Example"))))
+def test_omitted_middle_initial_cannot_bridge_conflicting_profiles(tmp_path, names):
+    works, nodes = duplicate_inputs(tmp_path)
+    template = pq.read_table(works).to_pylist()[0]
+    profile, _, other = pq.read_table(nodes).to_pylist()
+    rows, profiles = [], []
+    # Assign the three names to each possible ordering of the source IDs.
+    # Every source has two distinct papers with the same ORCID and institution.
+    for i, name in enumerate(names):
+        aid = 5088470719 + i
+        profiles.append(dict(profile, id=f"https://openalex.org/A{aid}", display_name=name))
+        byline = dict(template["authorship_evidence"][0], author_id=aid, raw_name=name)
+        for work in (2 * i + 1, 2 * i + 2):
+            rows.append(dict(template, work_id=work, author_ids=[aid, 5000000001], authorship_evidence=[byline]))
+    pq.write_table(pa.Table.from_pylist(rows), works)
+    pq.write_table(pa.Table.from_pylist(profiles + [other]), nodes)
+
+    out = tmp_path / "resolved"
+    report = resolve_identities(str(works), str(nodes), out)
+    assert report["merged_profiles"] == 0
+    assert json.loads((out / "profiles.json").read_text())["aliases"] == {}
+    for row in pq.read_table(out / "works.parquet").to_pylist():
+        assert row["author_ids"] == row["source_author_ids"]
+
+
+@pytest.mark.parametrize("middle, expected_merges", [("Daniel", 0), ("David", 1)])
+def test_full_bylines_must_agree_even_when_orcid_anchors_use_initials(tmp_path, middle, expected_merges):
+    works, nodes = duplicate_inputs(tmp_path)
+    rows = pq.read_table(works).to_pylist()
+    for i, word in enumerate(("David", middle)):
+        anchor = rows[2 * i]
+        byline = dict(anchor["authorship_evidence"][0], raw_name=f"Paul {word} Miller", raw_orcid=None)
+        rows.append(dict(anchor, work_id=5 + i, authorship_evidence=[byline]))
+    pq.write_table(pa.Table.from_pylist(rows), works)
+    report = resolve_identities(str(works), str(nodes), tmp_path / "resolved")
+    assert report["merged_profiles"] == expected_merges
+
+
 def test_same_orcid_without_shared_affiliation_or_network_does_not_merge(tmp_path):
     works, nodes = duplicate_inputs(tmp_path, inst_b="I999")
     report = resolve_identities(str(works), str(nodes), tmp_path / "resolved")
@@ -201,7 +240,6 @@ def test_source_inputs_are_unchanged_and_existing_repaired_inputs_are_rejected(t
     out = tmp_path / "resolved"
     resolve_identities(str(works), str(nodes), out)
     assert works.read_bytes() == before_works and nodes.read_bytes() == before_nodes
-    import pytest
     with pytest.raises(ValueError, match="already identity-resolved"):
         resolve_identities(str(out / "works.parquet"), str(out / "nodes.parquet"), tmp_path / "twice")
 
@@ -258,7 +296,6 @@ def test_invalid_registry_collisions_are_rejected(tmp_path):
     works, nodes = make_inputs(tmp_path)
     registry = tmp_path / "registry.json"
     registry.write_text(json.dumps({"tokens": {"one": -1, "two": -1}}))
-    import pytest
     with pytest.raises(ValueError, match="colliding keys"):
         resolve_identities(str(works), str(nodes), tmp_path / "resolved", registry_path=registry)
 
@@ -338,7 +375,6 @@ def test_conflicting_versions_of_one_work_fail_instead_of_picking_arbitrary_auth
     rows = pq.read_table(works).to_pylist()
     rows.append(dict(rows[0], author_ids=[5023477610, 5000000009]))
     pq.write_table(pa.Table.from_pylist(rows), works)
-    import pytest
     with pytest.raises(ValueError, match="conflicting versions"):
         resolve_identities(str(works), str(nodes), tmp_path / "resolved")
 
